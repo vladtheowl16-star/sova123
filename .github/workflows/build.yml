@@ -1,0 +1,42 @@
+# Experimental patch against jqssun/android-airplay-server v0.0.36 (GPL-3.0).
+# Corresponding source: https://github.com/jqssun/android-airplay-server/tree/v0.0.36
+# The local tcl-flush.patch contains all modifications.
+name: Build TCL Flush Test APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: jqssun/android-airplay-server
+          ref: v0.0.36
+          submodules: recursive
+          path: upstream
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android SDK components
+        run: sdkmanager "platforms;android-37" "ndk;27.0.12077973" "cmake;3.22.1"
+      - name: Apply experimental patch
+        working-directory: upstream
+        run: |
+          git apply --check ../tcl-flush.patch
+          git apply ../tcl-flush.patch
+      - name: Assemble debug APK
+        working-directory: upstream
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --stacktrace
+      - name: Save test APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: TCL-Flush-Test
+          path: upstream/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
