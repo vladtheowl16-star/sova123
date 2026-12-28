@@ -1,0 +1,147 @@
+diff --git a/app/src/main/cpp/audio_engine.h b/app/src/main/cpp/audio_engine.h
+--- a/app/src/main/cpp/audio_engine.h
++++ b/app/src/main/cpp/audio_engine.h
+@@ -30,6 +30,9 @@
+ /* sender volume as linear output gain, 1 = unity */
+ void audio_engine_set_client_gain(AudioEngine *engine, float gain);
+ 
++/* request discontinuity reset; applied on the next audio packet */
++void audio_engine_request_flush(AudioEngine *engine);
++
+ /* sender is switching audio formats */
+ void audio_engine_on_format(AudioEngine *engine, int ct, int spf);
+ 
+diff --git a/app/src/main/cpp/android_raop_callbacks.c b/app/src/main/cpp/android_raop_callbacks.c
+--- a/app/src/main/cpp/android_raop_callbacks.c
++++ b/app/src/main/cpp/android_raop_callbacks.c
+@@ -218,7 +218,11 @@
+         raop_remove_hls_connections(ctx->raop);
+     }
+ }
+-static void _audio_flush(void *cls) { LOGI("audio_flush"); }
++static void _audio_flush(void *cls) {
++    android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
++    LOGI("audio_flush: discontinuity requested");
++    if (ctx && ctx->audio_engine) audio_engine_request_flush(ctx->audio_engine);
++}
+ 
+ static void _audio_stop_coverart_rendering(void *cls) {
+     android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
+diff --git a/app/src/main/cpp/audio_engine.cpp b/app/src/main/cpp/audio_engine.cpp
+--- a/app/src/main/cpp/audio_engine.cpp
++++ b/app/src/main/cpp/audio_engine.cpp
+@@ -124,19 +124,30 @@
+         return true;
+     }
+ 
++    // callback can arrive outside the decode thread. Only signal here.
++    void requestFlush() { mFlushRequested.store(true, std::memory_order_release); }
++
+     // touches decoder: must not run concurrently with stop()
+     void decode(const uint8_t *data, size_t len, int ct, int64_t ptsNs) {
+         if (!mTimeline) return;
+-        if (mPending.load(std::memory_order_relaxed)) {
+-            if (AudioConfig *raw = mPending.exchange(nullptr, std::memory_order_acquire)) {
+-                std::unique_ptr<AudioConfig> c(raw);
+-                mDecoder = {};
+-                std::lock_guard<std::mutex> lk(mRebuildLock);
+-                if (mOutputActive) mOutput->stop();
+-                mOutput.reset();
+-                initInternals(*c);
+-                mOutputActive = mRunning ? mOutput->start() : false;
+-            }
++        const bool flush = mFlushRequested.exchange(false, std::memory_order_acq_rel);
++        std::unique_ptr<AudioConfig> pending;
++        if (mPending.load(std::memory_order_relaxed))
++            pending.reset(mPending.exchange(nullptr, std::memory_order_acquire));
++        if (pending || flush) {
++            // Joining the old MediaCodec drain thread first prevents writes from an
++            // earlier stream reaching the new timeline. Recreate rather than mutate
++            // a ring still held by a possibly late Oboe callback.
++            mDecoder = {};
++            mRetryAtNs = 0;
++            std::lock_guard<std::mutex> lk(mRebuildLock);
++            const AudioConfig cfg = pending ? *pending : *mApplied;
++            if (mOutputActive) mOutput->stop();
++            mOutput.reset();
++            initInternals(cfg);
++            mOutputActive = mRunning ? mOutput->start() : false;
++            if (flush) mLog->info("audio_flush: rebuilt decoder timeline and output; active=%d",
++                                  (int)mOutputActive);
+         }
+ 
+         const int ci = ctIndex(ct);
+@@ -212,6 +223,7 @@
+ 
+     // pending config change, applied on next decode()
+     std::atomic<AudioConfig *> mPending{nullptr};
++    std::atomic<bool> mFlushRequested{false};
+ 
+     AudioDebugData mDebug{};
+     std::atomic<int32_t> mDecodeErrors{0};
+@@ -244,6 +256,10 @@
+     if (engine) engine->setClientGain(gain);
+ }
+ 
++void audio_engine_request_flush(AudioEngine *engine) {
++    if (engine) engine->requestFlush();
++}
++
+ void audio_engine_on_format(AudioEngine *engine, int ct, int spf) {
+     if (engine) engine->onFormat(ct, spf);
+ }
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -11,7 +11,7 @@
+     rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use(::load)
+ }
+ 
+-val allAbis = listOf("arm64-v8a", "armeabi-v7a", "x86_64")
++val allAbis = listOf("arm64-v8a", "armeabi-v7a")
+ 
+ android {
+     namespace = "io.github.jqssun.airplay"
+@@ -30,11 +30,11 @@
+     }
+ 
+     defaultConfig {
+-        applicationId = "io.github.jqssun.airplay"
++        applicationId = "io.github.jqssun.airplay.tcltest"
+         minSdk = 23
+         targetSdk = 37
+         versionCode = 36
+-        versionName = "0.0.36"
++        versionName = "0.0.36-tcl-flush-test"
+ 
+         externalNativeBuild {
+             cmake {
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -1,6 +1,6 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <resources>
+-    <string name="app_name">AirPlay Server</string>
++    <string name="app_name">TCL Flush Test</string>
+ 
+     <!-- Notification -->
+     <string name="notification_channel">AirPlay Service</string>
+diff --git a/app/src/main/kotlin/io/github/jqssun/airplay/Prefs.kt b/app/src/main/kotlin/io/github/jqssun/airplay/Prefs.kt
+--- a/app/src/main/kotlin/io/github/jqssun/airplay/Prefs.kt
++++ b/app/src/main/kotlin/io/github/jqssun/airplay/Prefs.kt
+@@ -72,11 +72,11 @@
+ 
+     fun forced(v: String) = when (v) { ON -> true; OFF -> false; else -> null }
+ 
+-    val SERVER_NAME = str("server_name", "Android AirPlay", restart = true)
++    val SERVER_NAME = str("server_name", "TCL Flush Test", restart = true)
+     val SERVER_PORT = int("server_port", 7000, 1..65535, restart = true)
+     val AUTO_START = bool("auto_start", true)
+-    val BOOT_AUTO_START = bool("boot_auto_start", true)
+-    val RUN_IN_BACKGROUND = bool("run_in_background", true)
++    val BOOT_AUTO_START = bool("boot_auto_start", false)
++    val RUN_IN_BACKGROUND = bool("run_in_background", false)
+     val H265 = tri("h265", restart = true)
+     val ENFORCE_SDR = bool("enforce_sdr", true, restart = true)
+     val KEY_ALLOW_FRAME_DROP = bool(MediaFormat.KEY_ALLOW_FRAME_DROP, true, restart = true)
