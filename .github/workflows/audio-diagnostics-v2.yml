@@ -1,0 +1,84 @@
+# GPL-3.0: upstream jqssun/android-airplay-server v0.0.36.
+# Local changes: tcl-flush.patch and diagnostic additions below.
+name: Build TCL Audio Diagnostics v2
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: jqssun/android-airplay-server
+          ref: v0.0.36
+          submodules: recursive
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: Install Android SDK components
+        run: sdkmanager "platforms;android-36" "ndk;27.0.12077973" "cmake;3.22.1"
+      - name: Apply patch and diagnostic additions
+        working-directory: upstream
+        run: |
+          git apply --check ../tcl-flush.patch
+          git apply ../tcl-flush.patch
+          find . -name '*.gradle.kts' -not -path './.git/*' -exec sed -i -E 's/compileSdk[[:space:]]*=[[:space:]]*37/compileSdk = 36/g; s/targetSdk[[:space:]]*=[[:space:]]*37/targetSdk = 36/g' {} +
+          sed -i 's/Build.VERSION_CODES.CINNAMON_BUN/37/g; s/Manifest.permission.ACCESS_LOCAL_NETWORK/"android.permission.ACCESS_LOCAL_NETWORK"/g' app/src/main/kotlin/io/github/jqssun/airplay/{MainActivity,Permissions}.kt
+          python3 - <<'PY'
+          from pathlib import Path
+          def replace(path, old, new):
+              p = Path(path)
+              s = p.read_text()
+              assert old in s, (path, old)
+              p.write_text(s.replace(old, new, 1))
+          prefs = 'app/src/main/kotlin/io/github/jqssun/airplay/Prefs.kt'
+          replace(prefs, 'bool("benchmark_log", false, restart = true)', 'bool("benchmark_log", true, restart = true)')
+          replace(prefs, 'TCL Flush Test', 'TCL Audio Diag v2')
+          replace('app/src/main/res/values/strings.xml', 'TCL Flush Test', 'TCL Audio Diag v2')
+          replace('app/build.gradle.kts', 'applicationId = "io.github.jqssun.airplay.tcltest"', 'applicationId = "io.github.jqssun.airplay.tcltest2"')
+          replace('app/build.gradle.kts', '0.0.36-tcl-flush-test', '0.0.36-tcl-audio-diag-v2')
+          cpp = 'app/src/main/cpp/audio_engine.cpp'
+          replace(cpp, '    AudioDebugData mDebug{};', '''    int64_t mDiagLastArrivalNs = 0;
+              int64_t mDiagLastPtsNs = 0;
+              int64_t mDiagLastReportNs = 0;
+              AudioDebugData mDebug{};''')
+          replace(cpp, '        const int ci = ctIndex(ct);', '''        const int64_t diagNow = monoNs();
+                  const int64_t arrivalGap = mDiagLastArrivalNs ? diagNow - mDiagLastArrivalNs : 0;
+                  const int64_t ptsGap = (ptsNs && mDiagLastPtsNs) ? ptsNs - mDiagLastPtsNs : 0;
+                  if (!mDiagLastReportNs || diagNow - mDiagLastReportNs >= 2000000000LL || arrivalGap > 250000000LL) {
+                      const auto t = mTimeline->debugInfo();
+                      const auto d = mDecLatency.debugInfo();
+                      mLog->info("AUDIO DIAG gap=%lldms ptsStep=%lldms buf=%ums target=%ums trims=%u drops=%u silence=%u underrun=%u decode=%dus max=%dus errors=%d",
+                                 (long long)(arrivalGap / 1000000), (long long)(ptsGap / 1000000),
+                                 (unsigned)t.backlogMs, (unsigned)t.tunedCushionMs,
+                                 t.metrics.trims, t.metrics.drops, t.metrics.silences, t.metrics.underruns,
+                                 d.meanUs, d.maxUs, mDecodeErrors.load(std::memory_order_relaxed));
+                      mDiagLastReportNs = diagNow;
+                  }
+                  mDiagLastArrivalNs = diagNow;
+                  mDiagLastPtsNs = ptsNs;
+                  const int ci = ctIndex(ct);''')
+          PY
+          git diff --check
+      - name: Assemble debug APK
+        working-directory: upstream
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --console=plain
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TCL-Audio-Diag-v2
+          path: upstream/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
