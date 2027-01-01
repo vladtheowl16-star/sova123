@@ -558,6 +558,83 @@ jobs:
                       const int count=mDecodeErrors.fetch_add(1,std::memory_order_relaxed)+1;
                       if (count<=5 || count%10==0) mLog->info("1.3 DEC failure=%d status=%d bytes=%d",count,tclFailure,(int)len);
                   }''')
+          # Keep user preference independent of the OS grant. Refresh on returning to the TV app.
+          replace(ui,'import androidx.compose.ui.platform.LocalContext','''import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.foundation.clickable''')
+          s=ui.read_text()
+          a=s.index('        val needsOverlayPermission =')
+          b=s.index('        SectionHeader(stringResource(R.string.section_display))',a)
+          s=s[:a]+'''        SettingSwitch(
+                      title = stringResource(R.string.setting_launch_on_connect),
+                      description = if (launchOnConnect && !hasOverlayPermission) "Enabled. Check the TV permission below." else stringResource(R.string.setting_launch_on_connect_desc),
+                      checked = launchOnConnect,
+                      onCheckedChange = { value ->
+                          viewModel.set(Prefs.LAUNCH_ON_CONNECT, value)
+                          hasOverlayPermission = canAutoLaunch(ctx)
+                      }
+                  )
+                  ListItem(
+                      modifier = Modifier.dpadFocus(RectangleShape).clickable {
+                          hasOverlayPermission = canAutoLaunch(ctx)
+                          runCatching { _openOverlaySettings(ctx) }.onFailure {
+                              android.widget.Toast.makeText(ctx,"Open TV Settings > Apps > Special app access",android.widget.Toast.LENGTH_LONG).show()
+                          }
+                      },
+                      headlineContent = { Text("Display over other apps - SovaCast 1.3") },
+                      supportingContent = { Text(if (hasOverlayPermission) "Allowed by Android" else "Not confirmed. Press OK and select SovaCast 1.3 on the TV.") }
+                  )
+
+          '''+s[b:]
+          ui.write_text(s)
+          replace(ui,'Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(ctx)','io.github.jqssun.airplay.SovaVisibility.allowed(ctx)')
+          replace(activity,'@AndroidEntryPoint\nclass MainActivity : ComponentActivity() {','''internal object SovaVisibility {
+              @Volatile var resumed = false
+              fun allowed(c: android.content.Context): Boolean {
+                  if (android.os.Build.VERSION.SDK_INT < 29) return true
+                  if (runCatching { android.provider.Settings.canDrawOverlays(c) }.getOrDefault(false)) return true
+                  return runCatching {
+                      val ops = c.getSystemService(android.app.AppOpsManager::class.java)
+                      ops?.unsafeCheckOpNoThrow(android.app.AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW,android.os.Process.myUid(),c.packageName) == android.app.AppOpsManager.MODE_ALLOWED
+                  }.getOrDefault(false)
+              }
+          }
+
+          @AndroidEntryPoint
+          class MainActivity : ComponentActivity() {
+              override fun onPause() {
+                  SovaVisibility.resumed = false
+                  super.onPause()
+              }''')
+          replace(activity,'        super.onPostResume()', '''        super.onPostResume()
+                  SovaVisibility.resumed = true''')
+          replace(activity,'android.provider.Settings.canDrawOverlays(this) ||','SovaVisibility.allowed(this) ||')
+          replace(activity,'allow Display over other apps for SovaCast.', 'allow Display over other apps specifically for SovaCast 1.3.')
+          replace(svc,'import io.github.jqssun.airplay.Prefs\n','import io.github.jqssun.airplay.SovaVisibility\nimport io.github.jqssun.airplay.Prefs\n')
+          s=svc.read_text()
+          a=s.index('            val launchIntent = Intent(this, MainActivity::class.java)',s.index('private fun launchMainActivity()'))
+          b=s.index('    private fun _mediaAction',a)
+          s=s[:a]+'''            if (SovaVisibility.resumed || !shouldLaunchOnConnect()) return@post
+                      log("SovaCast 1.3 open requested, overlay=" + SovaVisibility.allowed(this))
+                      val launchIntent = Intent(this, MainActivity::class.java)
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                      runCatching { startActivity(launchIntent) }.onFailure { log("Open failed " + it.javaClass.simpleName) }
+                      _mainHandler.postDelayed({
+                          if (now == sovaLastOpen && !SovaVisibility.resumed && shouldLaunchOnConnect() &&
+                              (_connectionCount.value > 0 || _lastPin != null) && SovaVisibility.allowed(this)) {
+                              runCatching {
+                                  val am = getSystemService(android.app.ActivityManager::class.java)
+                                  val own = am?.appTasks?.firstOrNull { it.taskInfo.baseIntent.component?.className == MainActivity::class.java.name }
+                                  if (own != null) own.moveToFront() else startActivity(launchIntent)
+                                  log("SovaCast 1.3 foreground retry requested")
+                              }.onFailure { log("Foreground retry failed " + it.javaClass.simpleName) }
+                          }
+                      }, 950L)
+                  }
+              }
+
+          '''+s[b:]
+          svc.write_text(s)
+          assert 'checked = launchOnConnect' in ui.read_text() and 'own.moveToFront()' in s
           PY
           git diff --check
       - name: Test live audio backlog and resume
