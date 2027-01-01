@@ -1,0 +1,156 @@
+# GPL-3.0: upstream jqssun/android-airplay-server v0.0.36.
+# Local changes: tcl-flush.patch and diagnostic additions below.
+name: Build TCL Audio v3
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: jqssun/android-airplay-server
+          ref: v0.0.36
+          submodules: recursive
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: Install Android SDK components
+        run: sdkmanager "platforms;android-36" "ndk;27.0.12077973" "cmake;3.22.1"
+      - name: Apply patch and diagnostic additions
+        working-directory: upstream
+        run: |
+          git apply --check ../tcl-flush.patch
+          git apply ../tcl-flush.patch
+          find . -name '*.gradle.kts' -not -path './.git/*' -exec sed -i -E 's/compileSdk[[:space:]]*=[[:space:]]*37/compileSdk = 36/g; s/targetSdk[[:space:]]*=[[:space:]]*37/targetSdk = 36/g' {} +
+          sed -i 's/Build.VERSION_CODES.CINNAMON_BUN/37/g; s/Manifest.permission.ACCESS_LOCAL_NETWORK/"android.permission.ACCESS_LOCAL_NETWORK"/g' app/src/main/kotlin/io/github/jqssun/airplay/{MainActivity,Permissions}.kt
+          python3 - <<'PY'
+          from pathlib import Path
+          def replace(path, old, new):
+              p = Path(path)
+              s = p.read_text()
+              assert old in s, (path, old)
+              p.write_text(s.replace(old, new, 1))
+          prefs = 'app/src/main/kotlin/io/github/jqssun/airplay/Prefs.kt'
+          replace(prefs, 'bool("benchmark_log", false, restart = true)', 'bool("benchmark_log", true, restart = true)')
+          replace(prefs, 'TCL Flush Test', 'TCL Audio v3')
+          replace('app/src/main/res/values/strings.xml', 'TCL Flush Test', 'TCL Audio v3')
+          replace('app/build.gradle.kts', 'applicationId = "io.github.jqssun.airplay.tcltest"', 'applicationId = "io.github.jqssun.airplay.tcltest3"')
+          replace('app/build.gradle.kts', '0.0.36-tcl-flush-test', '0.0.36-tcl-audio-diag-v3')
+          cpp = 'app/src/main/cpp/audio_engine.cpp'
+          replace(cpp, '    AudioDebugData mDebug{};', '''    int64_t mDiagLastArrivalNs = 0;
+              int64_t mDiagLastPtsNs = 0;
+              int64_t mDiagLastReportNs = 0;
+              AudioDebugData mDebug{};''')
+          replace(cpp, '        const int ci = ctIndex(ct);', '''        const int64_t diagNow = monoNs();
+                  const int64_t arrivalGap = mDiagLastArrivalNs ? diagNow - mDiagLastArrivalNs : 0;
+                  const int64_t ptsGap = (ptsNs && mDiagLastPtsNs) ? ptsNs - mDiagLastPtsNs : 0;
+                  if (!mDiagLastReportNs || diagNow - mDiagLastReportNs >= 2000000000LL || arrivalGap > 250000000LL) {
+                      const auto t = mTimeline->debugInfo();
+                      const auto d = mDecLatency.debugInfo();
+                      mLog->info("AUDIO DIAG gap=%lldms ptsStep=%lldms buf=%ums target=%ums trims=%u drops=%u silence=%u underrun=%u decode=%dus max=%dus errors=%d",
+                                 (long long)(arrivalGap / 1000000), (long long)(ptsGap / 1000000),
+                                 (unsigned)t.backlogMs, (unsigned)t.tunedCushionMs,
+                                 t.metrics.trims, t.metrics.drops, t.metrics.silences, t.metrics.underruns,
+                                 d.meanUs, d.maxUs, mDecodeErrors.load(std::memory_order_relaxed));
+                      mDiagLastReportNs = diagNow;
+                  }
+                  mDiagLastArrivalNs = diagNow;
+                  mDiagLastPtsNs = ptsNs;
+                  const int ci = ctIndex(ct);''')
+          timeline = 'app/src/main/cpp/timeline_buffer.h'
+          # Keep ring capacity for bursts. Only the consumer advances the read cursor.
+          replace(timeline, 'const size_t tuned = mTracker.target();', '''const size_t tuned = std::min(mTracker.target(), (size_t)mSampleRate * 120 / 1000 * mChannels);''')
+          replace(timeline, 'const size_t avail = mRing.available();', '''size_t avail = mRing.available();
+                  const size_t ceiling = std::max(need, (size_t)mSampleRate * 180 / 1000 * mChannels);
+                  if (avail > ceiling) {
+                      const size_t keep = std::max(need, (size_t)mSampleRate * 120 / 1000 * mChannels);
+                      mRing.skip(avail - keep);
+                      mMetrics.countTrim();
+                      avail = keep;
+                      mAboveCapSinceNs = 0;
+                      mLastTrimBlockNs = now;
+                  }''')
+          replace(timeline, 'const size_t buffered = mRing.available();', '''const size_t buffered = mRing.available();
+                      const size_t startAt = std::min(tuned, std::max(need, (size_t)mSampleRate * 60 / 1000 * mChannels));''')
+          replace(timeline,'(2 * tuned / mChannels)', '(2 * startAt / mChannels)')
+          replace(timeline,'(buffered < tuned && !starved)', '(buffered < startAt && !starved)')
+          replace(timeline,'(uint16_t)(mTracker.target() / mChannels * 1000 / mSampleRate)', '(uint16_t)std::min((size_t)120, mTracker.target() / mChannels * 1000 / mSampleRate)')
+          replace(cpp, 'AUDIO DIAG gap=', 'AUDIO DIAG v3 gap=')
+          ui = Path(prefs).parent / 'ui/SettingsScreen.kt'
+          s = ui.read_text()
+          a = s.index('            SettingTextField(\n                label = stringResource(R.string.setting_oboe_buffer_frames)')
+          b = s.index('            SettingSwitch(', a)
+          # Keep exact input available on demand, after both diagnostic switches.
+          block = s[a:b].rstrip()
+          s = s[:a] + s[b:]
+          idx = s.index('\n        }',s.index('onCheckedChange = { viewModel.set(Prefs.BENCHMARK_LOG, it) }'))
+          s = s[:idx]+'''
+                      var editFrames by remember { mutableStateOf(false) }
+                      SettingSwitch(
+                          title = stringResource(R.string.setting_oboe_buffer_frames),
+                          description = "Edit frames: " + oboeBufferFrames + " (0 = Auto)",
+                          checked = editFrames,
+                          onCheckedChange = { editFrames = it }
+                      )
+                      if (editFrames) {
+          ''' + block + '''
+                      }''' + s[idx:]
+          ui.write_text(s)
+          PY
+          git diff --check
+      - name: Test live audio backlog and resume
+        working-directory: upstream
+        run: |
+          cat > /tmp/test-live.cpp <<'CPP'
+          #include <algorithm>
+          #include <atomic>
+          #include <memory>
+          #include <cstring>
+          #include <cassert>
+          #include <vector>
+          #include "timeline_buffer.h"
+          int main() {
+              for (int rate : {44100,48000}) {
+                  TimelineBuffer q(rate,2,0,95);
+                  q.noteOutputBufferFrames(rate / 5);
+                  std::vector<int16_t> pcm(2*(rate/100),1), out(pcm.size());
+                  for (int i=0; i<300; ++i) {
+                      if (i>=280) std::fill(pcm.begin(),pcm.end(),2);
+                      q.write(pcm.data(),pcm.size(),1000000000LL+i*10000000LL);
+                  }
+                  q.read(out.data(),rate/100);
+                  auto d=q.debugInfo();
+                  assert(d.backlogMs<=120 && d.metrics.trims>0 && out[0]==2);
+                  for(int i=0;i<30;++i) q.read(out.data(),rate/100);
+                  assert(q.debugInfo().backlogMs==0);
+                  for(int i=0;i<6;++i) q.write(pcm.data(),pcm.size(),7000000000LL+i*10000000LL);
+                  q.read(out.data(),rate/100);
+                  assert(out[0]==2);
+              }
+          }
+          CPP
+          g++ -std=c++20 -Iapp/src/main/cpp /tmp/test-live.cpp -o /tmp/test-live
+          /tmp/test-live
+      - name: Assemble debug APK
+        working-directory: upstream
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --console=plain
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TCL-Audio-Diag-v3
+          path: upstream/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
