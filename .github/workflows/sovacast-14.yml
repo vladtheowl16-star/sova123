@@ -1,0 +1,782 @@
+# GPL-3.0: upstream jqssun/android-airplay-server v0.0.36.
+# Local changes: tcl-flush.patch and diagnostic additions below.
+name: Build SovaCast 1.4
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: jqssun/android-airplay-server
+          ref: v0.0.36
+          submodules: recursive
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: Install Android SDK components
+        run: sdkmanager "platforms;android-36" "ndk;27.0.12077973" "cmake;3.22.1"
+      - name: Apply patch and diagnostic additions
+        working-directory: upstream
+        run: |
+          if ! command -v rsvg-convert >/dev/null; then sudo apt-get update -qq && sudo apt-get install -y librsvg2-bin fonts-dejavu-core; fi
+          git apply --check ../tcl-flush.patch
+          git apply ../tcl-flush.patch
+          find . -name '*.gradle.kts' -not -path './.git/*' -exec sed -i -E 's/compileSdk[[:space:]]*=[[:space:]]*37/compileSdk = 36/g; s/targetSdk[[:space:]]*=[[:space:]]*37/targetSdk = 36/g' {} +
+          sed -i 's/Build.VERSION_CODES.CINNAMON_BUN/37/g; s/Manifest.permission.ACCESS_LOCAL_NETWORK/"android.permission.ACCESS_LOCAL_NETWORK"/g' app/src/main/kotlin/io/github/jqssun/airplay/{MainActivity,Permissions}.kt
+          python3 - <<'PY'
+          from pathlib import Path
+          def replace(path, old, new):
+              p = Path(path)
+              s = p.read_text()
+              assert old in s, (path, old)
+              p.write_text(s.replace(old, new, 1))
+          prefs = 'app/src/main/kotlin/io/github/jqssun/airplay/Prefs.kt'
+          replace(prefs, 'bool("benchmark_log", false, restart = true)', 'bool("benchmark_log", true, restart = true)')
+          replace(prefs, 'TCL Flush Test', 'SovaCast 1.4')
+          replace('app/src/main/res/values/strings.xml', 'TCL Flush Test', 'SovaCast 1.4')
+          replace('app/build.gradle.kts', 'applicationId = "io.github.jqssun.airplay.tcltest"', 'applicationId = "io.github.jqssun.airplay.sovacast14"')
+          replace('app/build.gradle.kts', '0.0.36-tcl-flush-test', '1.4.0-sovacast')
+          cpp = 'app/src/main/cpp/audio_engine.cpp'
+          replace(cpp, '    AudioDebugData mDebug{};', '''    int64_t mDiagLastArrivalNs = 0;
+              int64_t mDiagLastPtsNs = 0;
+              int64_t mDiagLastReportNs = 0;
+              AudioDebugData mDebug{};''')
+          replace(cpp, '        const int ci = ctIndex(ct);', '''        const int64_t diagNow = monoNs();
+                  const int64_t arrivalGap = mDiagLastArrivalNs ? diagNow - mDiagLastArrivalNs : 0;
+                  const int64_t ptsGap = (ptsNs && mDiagLastPtsNs) ? ptsNs - mDiagLastPtsNs : 0;
+                  if (!mDiagLastReportNs || diagNow - mDiagLastReportNs >= 2000000000LL || arrivalGap > 250000000LL) {
+                      const auto t = mTimeline->debugInfo();
+                      const auto d = mDecLatency.debugInfo();
+                      mLog->info("AUDIO DIAG gap=%lldms ptsStep=%lldms buf=%ums target=%ums trims=%u drops=%u silence=%u underrun=%u decode=%dus max=%dus errors=%d",
+                                 (long long)(arrivalGap / 1000000), (long long)(ptsGap / 1000000),
+                                 (unsigned)t.backlogMs, (unsigned)t.tunedCushionMs,
+                                 t.metrics.trims, t.metrics.drops, t.metrics.silences, t.metrics.underruns,
+                                 d.meanUs, d.maxUs, mDecodeErrors.load(std::memory_order_relaxed));
+                      mDiagLastReportNs = diagNow;
+                  }
+                  mDiagLastArrivalNs = diagNow;
+                  mDiagLastPtsNs = ptsNs;
+                  const int ci = ctIndex(ct);''')
+          timeline = 'app/src/main/cpp/timeline_buffer.h'
+          replace(timeline,'BASE_CREEP_SHIFT = 10;', 'BASE_CREEP_SHIFT = 8;')
+          replace(timeline,'FORGET_SHIFT = 8;', 'FORGET_SHIFT = 7;')
+          replace(timeline,'MIN_CUSHION_MS = 0;', 'MIN_CUSHION_MS = 80;')
+          replace(timeline,'MAX_CUSHION_MS = 1000;', 'MAX_CUSHION_MS = 450;')
+          replace(timeline,'bool mHaveBase = false;', '''bool mHaveBase = false;
+              int64_t lastArrival11 = 0;
+              int64_t recentPeak11 = 0;''')
+          replace(timeline,'if (samples < mFloor) samples = mFloor;', '''// Brief receive stalls may be missed by a percentile. Hold a decaying reserve.
+                  const int64_t span = lastArrival11 ? arrivalNs - lastArrival11 : 0;
+                  lastArrival11 = arrivalNs;
+                  recentPeak11 = std::max<int64_t>(0, recentPeak11 - std::max<int64_t>(0,span)/20);
+                  if (span >= 50000000LL && span <= 600000000LL)
+                      recentPeak11 = std::max<int64_t>(recentPeak11,span+20000000LL);
+                  samples = std::max(samples,(size_t)(recentPeak11*mSampleRate/NS_PER_SEC)*mChannels);
+                  if (samples < mFloor) samples = mFloor;''')
+          replace(timeline,'const size_t avail = mRing.available();', '''size_t avail = mRing.available();
+                  const size_t keep = std::max(need,tuned);
+                  const size_t extra = std::max(need,(size_t)mSampleRate*60/1000*mChannels);
+                  if (avail > keep + extra) {
+                      mRing.skip(avail-keep);
+                      avail=keep;
+                      mMetrics.countTrim();
+                      mAboveCapSinceNs=0;
+                      mLastTrimBlockNs=now;
+                  }''')
+          replace(timeline,'(2 * tuned / mChannels)', '(tuned / mChannels + (size_t)mSampleRate / 20)')
+          replace(timeline,'(uint16_t)(mTracker.target() / mChannels * 1000 / mSampleRate)','(uint16_t)((mTracker.target() / mChannels * 1000 + mSampleRate/2) / mSampleRate)')
+          # Short initial fill with a larger recovery threshold.
+          replace(timeline,'DelayTracker mTracker;', '''const bool mQuickAuto;
+              bool mQuickReady = true;
+              uint32_t mGoodFrames = 0;
+              uint32_t mIdleFrames = 0;
+              DelayTracker mTracker;''')
+          replace(timeline,'mTracker(sampleRate, channels, staticCushionMs, percentilePct),','''mQuickAuto(staticCushionMs <= 0),
+                    mTracker(sampleRate, channels, staticCushionMs, percentilePct),''')
+          replace(timeline,'const size_t buffered = mRing.available();','''const size_t buffered = mRing.available();
+                      if (!buffered) {
+                          if (mIdleFrames < (uint32_t)mSampleRate) mIdleFrames += frames;
+                          if (mIdleFrames >= (uint32_t)mSampleRate * 120 / 1000) mQuickReady = true;
+                      } else mIdleFrames = 0;
+                      const bool quick = mQuickAuto && mQuickReady;
+                      const size_t startAt = quick ? std::min(tuned, std::max(need, (size_t)mSampleRate / 20 * mChannels)) : tuned;''')
+          replace(timeline,'(tuned / mChannels + (size_t)mSampleRate / 20)', '(startAt / mChannels + (size_t)mSampleRate / 20)')
+          replace(timeline,'buffered < tuned && !starved','buffered < startAt && !starved')
+          replace(timeline,'mPriming = false;', '''mPriming = false;
+                      mQuickReady = false;
+                      mGoodFrames = 0;''')
+          replace(timeline,'const size_t got = mRing.read(out, need);','''const size_t got = mRing.read(out, need);
+                  if (got == need && !mQuickReady) {
+                      mGoodFrames += frames;
+                      if (mGoodFrames >= 2u * mSampleRate) mQuickReady = true;
+                  }''')
+          replace(timeline,'mRing.skip(mRing.available());','''mRing.skip(mRing.available());
+                  mQuickReady = true;
+                  mIdleFrames = mPrimeSilenceFrames = 0;''')
+          replace(cpp, 'AUDIO DIAG gap=', 'AUDIO DIAG 1.4 gap=')
+          ui = Path(prefs).parent / 'ui/SettingsScreen.kt'
+          s = ui.read_text()
+          a = s.index('            SettingTextField(\n                label = stringResource(R.string.setting_oboe_buffer_frames)')
+          b = s.index('            SettingSwitch(', a)
+          # Keep exact input available on demand, after both diagnostic switches.
+          block = s[a:b].rstrip()
+          s = s[:a] + s[b:]
+          idx = s.index('\n        }',s.index('onCheckedChange = { viewModel.set(Prefs.BENCHMARK_LOG, it) }'))
+          s = s[:idx]+'''
+                      var editFrames by remember { mutableStateOf(false) }
+                      SettingSwitch(
+                          title = stringResource(R.string.setting_oboe_buffer_frames),
+                          description = "Edit frames: " + oboeBufferFrames + " (0 = Auto)",
+                          checked = editFrames,
+                          onCheckedChange = { editFrames = it }
+                      )
+                      if (editFrames) {
+          ''' + block + '''
+                      }''' + s[idx:]
+          ui.write_text(s)
+          import subprocess, re
+          base = Path('app/src/main/cpp')
+          svc = Path(prefs).parent/'service/AirPlayService.kt'
+          activity = Path(prefs).parent/'MainActivity.kt'
+          replace(prefs,'bool("require_pin", false','bool("require_pin", true')
+          replace(svc,'    override fun onConnectionInit() {','''    // Only the native AirPlay verified registration callback can add a sender.
+              @androidx.annotation.Keep
+              @Synchronized
+              fun sovaRemember(pk: String): Boolean {
+                  if (pk.length !in 32..128) return false
+                  val db = getSharedPreferences("sova_trust_v1", android.content.Context.MODE_PRIVATE)
+                  if (db.getBoolean(pk,false)) return true
+                  if (db.all.size >= 64) return false
+                  return db.edit().putBoolean(pk,true).commit()
+              }
+
+              @androidx.annotation.Keep
+              @Synchronized
+              fun sovaKnown(pk: String): Boolean = pk.length in 32..128 &&
+                  getSharedPreferences("sova_trust_v1", android.content.Context.MODE_PRIVATE).getBoolean(pk,false)
+
+              override fun onConnectionInit() {''')
+          cfile=base/'android_raop_callbacks.c'
+          s=cfile.read_text()
+          a=s.index('static void _register_client(')
+          b=s.index('\n}',s.index('static bool _check_register(',a))+2
+          s=s[:a]+'''static bool sova_trust(void *cls, const char *pk, const char *method) {
+              android_callback_ctx_t *ctx = (android_callback_ctx_t *)cls;
+              if (!ctx || !ctx->require_pin || !ctx->callback_obj || !pk || !*pk) return false;
+              JNIEnv *env = _get_env(ctx);
+              if (!env) return false;
+              jclass klass=(*env)->GetObjectClass(env,ctx->callback_obj);
+              jmethodID mid=klass ? (*env)->GetMethodID(env,klass,method,"(Ljava/lang/String;)Z") : NULL;
+              jstring arg=mid ? (*env)->NewStringUTF(env,pk) : NULL;
+              jboolean result=arg ? (*env)->CallBooleanMethod(env,ctx->callback_obj,mid,arg) : JNI_FALSE;
+              if ((*env)->ExceptionCheck(env)) {
+                  (*env)->ExceptionClear(env);
+                  result=JNI_FALSE;
+                  LOGE("SovaCast trust store unavailable");
+              }
+              if (arg) (*env)->DeleteLocalRef(env,arg);
+              if (klass) (*env)->DeleteLocalRef(env,klass);
+              return result==JNI_TRUE;
+          }
+          static void _register_client(void *cls, const char *device_id, const char *pk_str, const char *name) {
+              (void)device_id; (void)name;
+              if (!sova_trust(cls,pk_str,"sovaRemember")) LOGE("SovaCast could not save pairing");
+          }
+          static bool _check_register(void *cls, const char *pk_str) {
+              return sova_trust(cls,pk_str,"sovaKnown");
+          }'''+s[b:]
+          cfile.write_text(s)
+          replace(svc,'        _lastPin = pin','        if (shouldLaunchOnConnect()) launchMainActivity()\n        _lastPin = pin')
+          for sig in ['onMirrorRunning(running: Boolean)','onVideoPlay(location: String, startPositionSeconds: Float)','onAudioFormat(ct: Int, spf: Int, usingScreen: Boolean)']:
+              head='    override fun '+sig+' {'
+              cond='running && ' if 'Mirror' in sig else ''
+              replace(svc,head,head+'\n        if ('+cond+'shouldLaunchOnConnect()) launchMainActivity()')
+          replace(svc,'    private fun launchMainActivity() {\n        Handler(Looper.getMainLooper()).post {','''    private var sovaLastOpen = -5000L
+              private fun launchMainActivity() {
+                  Handler(Looper.getMainLooper()).post {
+                      val now = android.os.SystemClock.elapsedRealtime()
+                      if (now - sovaLastOpen < 350L) return@post
+                      sovaLastOpen = now''')
+          replace(svc,'Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT','Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP')
+          replace(activity,'    override fun onStart() {','''    override fun onPostResume() {
+                  super.onPostResume()
+                  val setup = getSharedPreferences("sova_setup", MODE_PRIVATE)
+                  if (Build.VERSION.SDK_INT < 29 || android.provider.Settings.canDrawOverlays(this) ||
+                      setup.getBoolean("explained",false) || isFinishing) return
+                  setup.edit().putBoolean("explained",true).apply()
+                  android.app.AlertDialog.Builder(this)
+                      .setTitle("Open SovaCast automatically")
+                      .setMessage("To switch from another TV app when your iPhone connects, allow Display over other apps for SovaCast. New devices will need a PIN once.")
+                      .setNegativeButton("Later",null)
+                      .setPositiveButton("Open settings") { _, _ ->
+                          for (route in listOf(
+                              Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,android.net.Uri.parse("package:" + packageName)),
+                              Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION),
+                              Intent(android.provider.Settings.ACTION_SETTINGS))) {
+                              if (runCatching { startActivity(route) }.isSuccess) break
+                          }
+                      }.show()
+              }
+
+              override fun onStart() {''')
+          res=Path('app/src/main/res')
+          for f in res.glob('values*/strings.xml'):
+              s=f.read_text()
+              s=re.sub(r'(<string name="app_name"[^>]*>)[^<]*(</string>)',r'\g<1>SovaCast 1.4\2',s)
+              s=s.replace('AirPlay Server Running','SovaCast is ready').replace('Require PIN (Beta)','PIN for new devices').replace('Require 4-digit PIN for each new connection','Enter the PIN once per device. Clear app data to forget all devices.')
+              f.write_text(s)
+          assert 'android.permission.SYSTEM_ALERT_WINDOW' in Path('app/src/main/AndroidManifest.xml').read_text()
+          assert 'sovaRemember' in svc.read_text() and 'sovaKnown' in cfile.read_text()
+          import shutil
+          from xml.etree import ElementTree as ET
+          owl='''<path fill="url(#wing)" d="M8 8Q31 12 50 24Q69 12 92 8L87 34C102 61 82 86 50 96C18 86 -2 61 13 34Z"/>
+          <path fill="#0B1730" d="M14 31Q33 23 50 41Q67 23 86 31Q94 67 50 81Q6 67 14 31Z"/>
+          <g fill="#F1FCFF"><circle cx="32" cy="49" r="15"/><circle cx="68" cy="49" r="15"/></g>
+          <g fill="#0C1534"><circle cx="34" cy="48" r="8.6"/><circle cx="66" cy="48" r="8.6"/></g>
+          <g fill="white"><circle cx="36" cy="45" r="2.7"/><circle cx="68" cy="45" r="2.7"/></g>
+          <path fill="#FFBC54" d="M44 60Q44 58 46 59L58 66Q60 67 58 68L46 75Q44 76 44 74Z"/>'''
+          def draw(filename,w,h,content):
+              svg=f'''<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><defs>
+              <linearGradient id="wing" x2="0.85" y2="1"><stop stop-color="#66FFE0"/><stop offset="1" stop-color="#4190FF"/></linearGradient>
+              <linearGradient id="night" x2="1" y2="0.55"><stop stop-color="#143657"/><stop offset="1" stop-color="#090D28"/></linearGradient></defs>
+              <rect width="100%" height="100%" fill="url(#night)"/>{content}</svg>'''
+              p=Path('/tmp/sova.svg');p.write_text(svg)
+              dest=res/'drawable-nodpi'/filename
+              dest.parent.mkdir(exist_ok=True)
+              subprocess.run(['rsvg-convert','-o',str(dest),str(p)],check=True)
+          draw('sova_mark.png',512,512,'<g transform="translate(61 54) scale(3.9)">'+owl+'</g>')
+          draw('sova_tv.png',960,540,'''<g transform="translate(341 39) scale(2.78)">'''+owl+'''</g><text x="480" y="438" text-anchor="middle" font-family="DejaVu Sans" font-weight="bold" font-size="115" letter-spacing="-5" fill="#F4FBFF">Sova<tspan fill="#66EAD8">Cast</tspan></text>''')
+          replace('app/build.gradle.kts','versionCode = 36','versionCode = 140')
+          boot=Path(prefs).parent/'BootReceiver.kt'
+          replace(boot,'if (intent.action != Intent.ACTION_BOOT_COMPLETED &&','if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED && intent.action != Intent.ACTION_BOOT_COMPLETED &&')
+          replace(boot,'ContextCompat.startForegroundService(context, serviceIntent)','''val trace=context.getSharedPreferences("sova_boot",Context.MODE_PRIVATE)
+                  trace.edit().putString("event",intent.action).putLong("time",System.currentTimeMillis()).apply()
+                  try { ContextCompat.startForegroundService(context, serviceIntent) }
+                  catch (e: RuntimeException) {
+                      trace.edit().putString("event","Start blocked: " + e.javaClass.simpleName).apply()
+                      android.util.Log.w("SovaCast", "Boot service start failed", e)
+                  }''')
+          replace('app/src/main/AndroidManifest.xml','<action android:name="android.intent.action.BOOT_COMPLETED" />','''<action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />''')
+          s=svc.read_text()
+          a=s.index('    override fun onStartCommand(')
+          b=s.index('    fun startServer()',a)
+          s=s[:a]+'''    private var sovaTries = 0
+              private var sovaRequested = false
+              private var sovaServices = emptyList<MdnsService>()
+              private val sovaNetwork by lazy { getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager }
+              private fun sovaOnline(): Boolean = runCatching {
+                  sovaNetwork.allNetworks.any { network ->
+                      val cap=sovaNetwork.getNetworkCapabilities(network) ?: return@any false
+                      (cap.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) ||
+                       cap.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) &&
+                          sovaNetwork.getLinkProperties(network)?.linkAddresses?.any { !it.address.isLinkLocalAddress } == true
+                  }
+              }.getOrDefault(false)
+
+              private val sovaAnnounce = Runnable {
+                  if (_serverState.value == ServerState.RUNNING && sovaServices.isNotEmpty() &&
+                      !prefs[Prefs.USB_ONLY] && _connectionCount.value == 0 && sovaOnline()) {
+                      runCatching {
+                          nsdManager?.release()
+                          nsdManager = NsdServiceManager(this)
+                          nsdManager?.acquireMulticastLock()
+                          nsdManager?.register(sovaServices)
+                          log("SovaCast 1.4: AirPlay discovery refreshed")
+                      }.onFailure { log("Discovery refresh failed: " + it.javaClass.simpleName) }
+                  }
+              }
+              private val sovaWatcher = object : android.net.ConnectivityManager.NetworkCallback() {
+                  override fun onAvailable(network: android.net.Network) {
+                      _mainHandler.removeCallbacks(sovaAnnounce)
+                      _mainHandler.postDelayed(sovaAnnounce, 6500L)
+                  }
+              }
+              private val sovaStart = object : Runnable {
+                  override fun run() {
+                      if (!sovaRequested || _serverState.value == ServerState.RUNNING) return
+                      if (!prefs[Prefs.USB_ONLY] && !sovaOnline() && sovaTries < 30) {
+                          ++sovaTries
+                          _mainHandler.postDelayed(this,3000L)
+                          return
+                      }
+                      if (!foregroundStarted) promoteToForeground()
+                      _startServer(ensureServiceStarted = false)
+                      if (_serverState.value == ServerState.RUNNING) {
+                          log("SovaCast 1.4: background start OK, retries=" + sovaTries)
+                      } else if (++sovaTries < 36 && hasLocalNetwork()) {
+                          promoteToForeground()
+                          _mainHandler.postDelayed(this,5000L)
+                      } else stopServer()
+                  }
+              }
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  super.onStartCommand(intent,flags,startId)
+                  if (intent?.action == ACTION_START_SERVER || (intent == null && prefs[Prefs.RUN_IN_BACKGROUND])) {
+                      sovaRequested=true
+                      sovaTries=0
+                      promoteToForeground()
+                      _mainHandler.removeCallbacks(sovaStart)
+                      _mainHandler.postDelayed(sovaStart,1500L)
+                  }
+                  return if (prefs[Prefs.RUN_IN_BACKGROUND] && (sovaRequested || _serverState.value==ServerState.RUNNING)) START_STICKY else START_NOT_STICKY
+              }
+
+          '''+s[b:]
+          svc.write_text(s)
+          replace(svc,'        super.onCreate()', '''        super.onCreate()
+                  if (android.os.Build.VERSION.SDK_INT >= 24) {
+                      runCatching { sovaNetwork.registerDefaultNetworkCallback(sovaWatcher) }
+                  }''')
+          replace(svc,'            nsdManager?.register(services)','''            sovaServices=services
+                      nsdManager?.register(services)''')
+          replace(svc,'    fun stopServer() {','''    fun stopServer() {
+                  sovaRequested=false
+                  _mainHandler.removeCallbacks(sovaStart)
+                  _mainHandler.removeCallbacks(sovaAnnounce)''')
+          replace(svc,'    override fun onDestroy() {','''    override fun onDestroy() {
+                  runCatching { sovaNetwork.unregisterNetworkCallback(sovaWatcher) }''')
+          replace(svc,'        log("Server started on port $port")','''        log("Server started on port $port")
+                  val trace=getSharedPreferences("sova_boot",Context.MODE_PRIVATE)
+                  val time=trace.getLong("time",0L)
+                  val current=time>0 && System.currentTimeMillis()-time <= android.os.SystemClock.elapsedRealtime()+3000L
+                  log("SovaCast 1.4 boot: " + if (current) trace.getString("event","unknown") else "no boot event this session")''')
+          manifest=Path('app/src/main/AndroidManifest.xml')
+          s=manifest.read_text().replace('@mipmap/ic_launcher_round','@drawable/sova_mark').replace('@mipmap/ic_launcher','@drawable/sova_mark').replace('@drawable/banner','@drawable/sova_tv')
+          assert '@drawable/sova_tv' in s and '@drawable/sova_mark' in s
+          ET.fromstring(s)
+          manifest.write_text(s)
+          # Android TV 11: regular boot, early boot + deferred job, persisted fallback.
+          replace(manifest,'android:name=".BootReceiver"','''android:name=".BootReceiver"
+                      android:directBootAware="true"''')
+          replace(manifest,'<action android:name="android.intent.action.BOOT_COMPLETED" />','''<action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />''')
+          replace(manifest,'</application>','''    <service android:name=".SovaBootJob" android:exported="true"
+                      android:permission="android.permission.BIND_JOB_SERVICE" />
+              </application>''')
+          replace(boot,'        if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED', '''        if (android.os.Build.VERSION.SDK_INT >= 24 && intent.action == Intent.ACTION_LOCKED_BOOT_COMPLETED) {
+                      SovaBootJob.schedule(context, false)
+                      return
+                  }
+                  if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED''')
+          replace(boot,'        val prefs = context.getSharedPreferences', '''        if (android.os.Build.VERSION.SDK_INT >= 24 && context.getSystemService(android.os.UserManager::class.java)?.isUserUnlocked != true) {
+                      SovaBootJob.schedule(context, false)
+                      return
+                  }
+                  val prefs = context.getSharedPreferences''')
+          replace(boot,'        val serviceIntent = Intent', '''        SovaBootJob.schedule(context, false)
+                  val serviceIntent = Intent''')
+          with boot.open('a') as f:
+              f.write('''
+          class SovaBootJob : android.app.job.JobService() {
+              companion object {
+                  private const val CHECK = 13001
+                  private const val RETRY = 13002
+                  fun cycle(c: Context): Int = android.provider.Settings.Global.getInt(c.contentResolver,"boot_count",-1)
+                  fun schedule(c: Context, periodic: Boolean) {
+                      if (android.os.Build.VERSION.SDK_INT !in 24..30) return
+                      runCatching {
+                          val js = c.getSystemService(android.app.job.JobScheduler::class.java) ?: return
+                          val id = if (periodic) CHECK else RETRY
+                          if (periodic && js.getPendingJob(id) != null) return
+                          val b = android.app.job.JobInfo.Builder(id, android.content.ComponentName(c,SovaBootJob::class.java))
+                          if (periodic) b.setPersisted(true).setPeriodic(900000L)
+                          else b.setMinimumLatency(25000L).setOverrideDeadline(60000L)
+                          if (js.schedule(b.build()) != android.app.job.JobScheduler.RESULT_SUCCESS) android.util.Log.w("SovaCast","Job not scheduled")
+                      }.onFailure { android.util.Log.w("SovaCast","Job unavailable",it) }
+                  }
+                  fun mark(c: Context, state: String) {
+                      c.getSharedPreferences("sova_boot",Context.MODE_PRIVATE).edit().putInt("handled",cycle(c)).putString("state",state).apply()
+                  }
+              }
+              override fun onStopJob(params: android.app.job.JobParameters): Boolean = false
+              override fun onStartJob(params: android.app.job.JobParameters): Boolean {
+                  if (android.os.Build.VERSION.SDK_INT !in 24..30) return false
+                  val prefs = getSharedPreferences(Prefs.NAME,Context.MODE_PRIVATE)
+                  if (!prefs[Prefs.BOOT_AUTO_START] || !prefs[Prefs.RUN_IN_BACKGROUND]) return false
+                  val trace = getSharedPreferences("sova_boot",Context.MODE_PRIVATE)
+                  val n = cycle(this)
+                  if (n < 0 || trace.getInt("handled",-2)==n) return false
+                  val attempts = if (trace.getInt("jobBoot",-2)==n) trace.getInt("attempts",0) else 0
+                  if (attempts >= 2) return false
+                  trace.edit().putInt("jobBoot",n).putInt("attempts",attempts+1).putLong("time",System.currentTimeMillis())
+                      .putString("event","retry job " + params.jobId).apply()
+                  runCatching { ContextCompat.startForegroundService(this,Intent(this,AirPlayService::class.java).setAction(AirPlayService.ACTION_START_SERVER)) }
+                      .onFailure { trace.edit().putString("event","job blocked " + it.javaClass.simpleName).apply() }
+                  return false
+              }
+          }
+          ''')
+          replace(activity,'        super.onCreate(savedInstanceState)','''        super.onCreate(savedInstanceState)
+                  SovaBootJob.schedule(this,true)''')
+          replace(svc,'        _serverState.value = ServerState.RUNNING','''        _serverState.value = ServerState.RUNNING
+                  io.github.jqssun.airplay.SovaBootJob.mark(this,"started")
+                  if (sovaRequested) {
+                      _mainHandler.removeCallbacks(sovaAnnounce)
+                      _mainHandler.postDelayed(sovaAnnounce, 18000L)
+                  }''')
+          replace(svc,'    fun stopServer() {','''    fun stopServer() {
+                  io.github.jqssun.airplay.SovaBootJob.mark(this,"stopped")''')
+          replace(svc,'                      } else stopServer()'.strip(),''' } else {
+                          sovaRequested=false
+                          stopSelf()
+                      }''')
+          replace(svc,'                  sovaRequested=true'.strip(),'''if (sovaRequested || _serverState.value == ServerState.RUNNING) {
+                          if (!foregroundStarted) promoteToForeground()
+                          return if (prefs[Prefs.RUN_IN_BACKGROUND]) START_STICKY else START_NOT_STICKY
+                      }
+                      sovaRequested=true''')
+          # 1.4: preserve the fresh tail of overlapping PCM and cushion short stalls.
+          replace(timeline,'// slot already passed (late/overlap): drop','''// Retain only whole frames beyond the previous end, never replay stale PCM.
+                      if (mQuickAuto && -gapNs < durNs) {
+                          const size_t overlap = (size_t)((-gapNs * mSampleRate + NS_PER_SEC - 1) / NS_PER_SEC) * mChannels;
+                          if (overlap < samples) {
+                              mRing.write(pcm + overlap, samples - overlap);
+                              mExpectedPtsNs = ptsNs + durNs;
+                              return;
+                          }
+                      }''')
+          replace(timeline,'bool mQuickReady = true;', '''bool mQuickReady = true;
+              bool mRecovering = false;''')
+          replace(timeline,'const bool quick = mQuickAuto && mQuickReady;', '''const bool quick = mQuickAuto && mQuickReady && !mRecovering;
+                      if (mQuickAuto && mIdleFrames >= (uint32_t)mSampleRate * 120 / 1000) mRecovering = false;''')
+          replace(timeline,'const size_t startAt = quick ? std::min(tuned, std::max(need, (size_t)mSampleRate / 20 * mChannels)) : tuned;', '''const size_t shortStart = (size_t)mSampleRate * 60 / 1000 * mChannels;
+                      const size_t reserve = (size_t)mSampleRate * 110 / 1000 * mChannels;
+                      const size_t startAt = quick ? std::min(tuned, std::max(need,shortStart)) :
+                          (mQuickAuto && mRecovering ? std::max(tuned,reserve) : tuned);''')
+          replace(timeline,'mUnderran.store(true,', '''mRecovering = mQuickAuto;
+                      mUnderran.store(true,''')
+          replace(timeline,'mIdleFrames = mPrimeSilenceFrames = 0;', '''mIdleFrames = mPrimeSilenceFrames = 0;
+                  mRecovering = false;''')
+          replace(timeline,'mPriming = false;', '''mPriming = false;
+                      mRecovering = false;''')
+          import subprocess, difflib
+          base = Path('app/src/main/cpp')
+          ux = base/'third_party/UxPlay'
+          patchdir = base/'patches/UxPlay'
+          for file in sorted(patchdir.glob('*.patch')):
+              subprocess.run(['git','apply','--unidiff-zero',str(file.resolve())],cwd=ux,check=True)
+          changes = []
+          def diff(name, before, after):
+              assert before != after
+              changes.extend(difflib.unified_diff(before.splitlines(True),after.splitlines(True),'a/lib/'+name,'b/lib/'+name,n=0))
+          r = (ux/'lib/raop_rtp.c').read_text()
+          s = r
+          pos = s.index(';', s.index('recvfrom(raop_rtp->dsock'))+1
+          s = s[:pos]+'''
+                      extern void tcl_rx_event(int);
+                      if (packetlen >= 12) tcl_rx_event(0);
+          '''+s[pos:]
+          pos = s.rindex('\n',0,s.index('raop_buffer_enqueue(raop_rtp->buffer, packet,'))
+          s = s[:pos]+'\n            tcl_rx_event(1);'+s[pos:]
+          import re
+          s,n = re.subn(r'(raop_buffer_dequeue\([^;]*?,\s*)no_resend(\s*\))',r'\g<1>(raop_rtp->ct == 8 && !no_resend ? 2 : no_resend)\2',s,count=1)
+          assert n == 1
+          diff('raop_rtp.c',r,s)
+          b = (ux/'lib/raop_buffer.c').read_text()
+          pos = b.index('if (no_resend)',b.index('raop_buffer_dequeue('))
+          fix = '''if (no_resend == 2) {
+                  extern void tcl_rx_event(int);
+                  // AAC-ELD only. Keep four positions for reordering, even across wrap.
+                  while (!entry->filled && entry_count > 4) {
+                      tcl_rx_event(2);
+                      raop_buffer->first_seqnum += 1;
+                      --entry_count;
+                      entry = &raop_buffer->entries[raop_buffer->first_seqnum % RAOP_BUFFER_LENGTH];
+                  }
+                  if (!entry->filled) return NULL;
+                  no_resend = 0;
+              }
+              '''
+          diff('raop_buffer.c',b,b[:pos]+fix+b[pos:])
+          (patchdir/'zz-tcl-live.patch').write_text(''.join(changes))
+          subprocess.run(['git','apply','--check','--unidiff-zero',str((patchdir/'zz-tcl-live.patch').resolve())],cwd=ux,check=True)
+          # Test the exact inserted C block with an omitted packet and wrap-around.
+          Path('/tmp/tcl-gap.c').write_text('''#include <assert.h>
+          #include <stddef.h>
+          #define RAOP_BUFFER_LENGTH 256
+          struct slot {int filled;};
+          struct queue {unsigned short first_seqnum; struct slot entries[256];};
+          static int skipped;
+          void tcl_rx_event(int x){if(x==2) ++skipped;}
+          void *probe(struct queue *raop_buffer,int entry_count,int no_resend){
+              struct slot *entry=&raop_buffer->entries[raop_buffer->first_seqnum%256];
+              '''+fix+'''
+              return entry->filled ? entry : NULL;
+          }
+          int main(void){
+              struct queue q={.first_seqnum=65535}; q.entries[0].filled=1;
+              assert(!probe(&q,4,2) && skipped==0);
+              assert(!probe(&q,5,0) && skipped==0);
+              assert(probe(&q,5,2)==&q.entries[0] && skipped==1 && q.first_seqnum==0);
+              q.entries[0].filled=0;
+              assert(!probe(&q,256,2) && q.first_seqnum==252);
+          }
+          ''')
+          replace(cpp,'#include "timeline_buffer.h"','''#include "timeline_buffer.h"
+          struct TclRx {
+              unsigned packets=0, data=0, missed=0;
+              int64_t last=0, maxGap=0, lastData=0, maxData=0;
+          };
+          static thread_local TclRx rx4;
+          extern "C" void tcl_rx_event(int kind) {
+              if (kind==2) { ++rx4.missed; return; }
+              const int64_t now=monoNs();
+              auto &last=kind ? rx4.lastData : rx4.last;
+              auto &peak=kind ? rx4.maxData : rx4.maxGap;
+              if(last && now-last>peak) peak=now-last;
+              last=now;
+              if(kind) ++rx4.data; else ++rx4.packets;
+          }''')
+          replace(cpp,'mDiagLastReportNs = diagNow;', '''mLog->info("1.4 RX udp=%u data=%u udpGap=%lldms dataGap=%lldms skipped=%u ct=%d",
+                                     rx4.packets,rx4.data,(long long)(rx4.maxGap/1000000),(long long)(rx4.maxData/1000000),rx4.missed,ct);
+                      rx4.packets=rx4.data=rx4.missed=0;
+                      rx4.maxGap=rx4.maxData=0;
+                      mDiagLastReportNs = diagNow;''')
+          header = base/'audio_decoder.h'
+          replace(header,'if (ii < 0) return false;', '''if (ii < 0) { tclFailure = (int)ii; return false; }''')
+          replace(header,'if (!in) return false;', 'if (!in) { tclFailure = -9001; return false; }')
+          replace(header,'if (avcodec_send_packet(mCtx, mPkt) < 0) return false;', 'if (int rc = avcodec_send_packet(mCtx, mPkt); rc < 0) { tclFailure = rc; return false; }')
+          replace(header,'return ret == AVERROR(EAGAIN);','if (ret != AVERROR(EAGAIN)) tclFailure=ret;\n        return ret == AVERROR(EAGAIN);')
+          replace(header,'static constexpr int CT_ALAC', 'static thread_local int tclFailure=0;\nstatic constexpr int CT_ALAC')
+          replace(cpp, 'if (mDecoder.decoder && !mDecoder.decoder->decode(data, len, ptsNs))\n            mDecodeErrors.fetch_add(1, std::memory_order_relaxed);','''tclFailure=0;
+                  if (mDecoder.decoder && !mDecoder.decoder->decode(data, len, ptsNs)) {
+                      const int count=mDecodeErrors.fetch_add(1,std::memory_order_relaxed)+1;
+                      if (count<=5 || count%10==0) mLog->info("1.4 DEC failure=%d status=%d bytes=%d",count,tclFailure,(int)len);
+                  }''')
+          # Keep user preference independent of the OS grant. Refresh on returning to the TV app.
+          replace(ui,'import androidx.compose.ui.platform.LocalContext','''import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.foundation.clickable''')
+          s=ui.read_text()
+          a=s.index('        val needsOverlayPermission =')
+          b=s.index('        SectionHeader(stringResource(R.string.section_display))',a)
+          s=s[:a]+'''        SettingSwitch(
+                      title = stringResource(R.string.setting_launch_on_connect),
+                      description = if (launchOnConnect && !hasOverlayPermission) "Enabled. Check the TV permission below." else stringResource(R.string.setting_launch_on_connect_desc),
+                      checked = launchOnConnect,
+                      onCheckedChange = { value ->
+                          viewModel.set(Prefs.LAUNCH_ON_CONNECT, value)
+                          hasOverlayPermission = canAutoLaunch(ctx)
+                      }
+                  )
+                  ListItem(
+                      modifier = Modifier.dpadFocus(RectangleShape).clickable {
+                          hasOverlayPermission = canAutoLaunch(ctx)
+                          runCatching { _openOverlaySettings(ctx) }.onFailure {
+                              android.widget.Toast.makeText(ctx,"Open TV Settings > Apps > Special app access",android.widget.Toast.LENGTH_LONG).show()
+                          }
+                      },
+                      headlineContent = { Text("Display over other apps - SovaCast 1.4") },
+                      supportingContent = { Text(if (hasOverlayPermission) "Allowed by Android" else "Not confirmed. Press OK and select SovaCast 1.4 on the TV.") }
+                  )
+
+          '''+s[b:]
+          ui.write_text(s)
+          replace(ui,'Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(ctx)','io.github.jqssun.airplay.SovaVisibility.allowed(ctx)')
+          replace(activity,'@AndroidEntryPoint\nclass MainActivity : ComponentActivity() {','''internal object SovaVisibility {
+              @Volatile var resumed = false
+              fun allowed(c: android.content.Context): Boolean {
+                  if (android.os.Build.VERSION.SDK_INT < 29) return true
+                  if (runCatching { android.provider.Settings.canDrawOverlays(c) }.getOrDefault(false)) return true
+                  return runCatching {
+                      val ops = c.getSystemService(android.app.AppOpsManager::class.java)
+                      ops?.unsafeCheckOpNoThrow(android.app.AppOpsManager.OPSTR_SYSTEM_ALERT_WINDOW,android.os.Process.myUid(),c.packageName) == android.app.AppOpsManager.MODE_ALLOWED
+                  }.getOrDefault(false)
+              }
+          }
+
+          @AndroidEntryPoint
+          class MainActivity : ComponentActivity() {
+              override fun onPause() {
+                  SovaVisibility.resumed = false
+                  super.onPause()
+              }''')
+          replace(activity,'        super.onPostResume()', '''        super.onPostResume()
+                  SovaVisibility.resumed = true''')
+          replace(activity,'android.provider.Settings.canDrawOverlays(this) ||','SovaVisibility.allowed(this) ||')
+          replace(activity,'allow Display over other apps for SovaCast.', 'allow Display over other apps specifically for SovaCast 1.4.')
+          replace(svc,'import io.github.jqssun.airplay.Prefs\n','import io.github.jqssun.airplay.SovaVisibility\nimport io.github.jqssun.airplay.Prefs\n')
+          s=svc.read_text()
+          a=s.index('            val launchIntent = Intent(this, MainActivity::class.java)',s.index('private fun launchMainActivity()'))
+          b=s.index('    private fun _mediaAction',a)
+          s=s[:a]+'''            if (SovaVisibility.resumed || !shouldLaunchOnConnect()) return@post
+                      log("SovaCast 1.4 open requested, overlay=" + SovaVisibility.allowed(this))
+                      val launchIntent = Intent(this, MainActivity::class.java)
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                      runCatching { startActivity(launchIntent) }.onFailure { log("Open failed " + it.javaClass.simpleName) }
+                      _mainHandler.postDelayed({
+                          if (now == sovaLastOpen && !SovaVisibility.resumed && shouldLaunchOnConnect() &&
+                              (_connectionCount.value > 0 || _lastPin != null) && SovaVisibility.allowed(this)) {
+                              runCatching {
+                                  val am = getSystemService(android.app.ActivityManager::class.java)
+                                  val own = am?.appTasks?.firstOrNull { it.taskInfo.baseIntent.component?.className == MainActivity::class.java.name }
+                                  if (own != null) own.moveToFront() else startActivity(launchIntent)
+                                  log("SovaCast 1.4 foreground retry requested")
+                              }.onFailure { log("Foreground retry failed " + it.javaClass.simpleName) }
+                          }
+                      }, 950L)
+                  }
+              }
+
+          '''+s[b:]
+          svc.write_text(s)
+          assert 'checked = launchOnConnect' in ui.read_text() and 'own.moveToFront()' in s
+          # Android 11: arm a persisted network job at orderly shutdown. Also handle clock sync after boot.
+          replace(manifest,'<action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />','''<action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.TIME_SET" />
+                          <action android:name="android.intent.action.ACTION_SHUTDOWN" />''')
+          replace(boot,'        if (android.os.Build.VERSION.SDK_INT >= 24 && intent.action == Intent.ACTION_LOCKED_BOOT_COMPLETED)', '''        if (android.os.Build.VERSION.SDK_INT in 24..30) {
+                      if (intent.action == Intent.ACTION_SHUTDOWN) {
+                          SovaBootJob.arm(context)
+                          return
+                      }
+                      if (intent.action == Intent.ACTION_TIME_CHANGED) {
+                          if (context.getSystemService(android.os.UserManager::class.java)?.isUserUnlocked == true) {
+                              SovaBootJob.schedule(context,false)
+                          }
+                          return
+                      }
+                  }
+                  if (android.os.Build.VERSION.SDK_INT >= 24 && intent.action == Intent.ACTION_LOCKED_BOOT_COMPLETED)''')
+          replace(boot,'private const val CHECK = 13001','''private const val CHECK = 13001
+                  @Volatile var live = false
+                  fun arm(c: Context) {
+                      if (android.os.Build.VERSION.SDK_INT !in 24..30) return
+                      runCatching {
+                          val js = c.getSystemService(android.app.job.JobScheduler::class.java) ?: return
+                          val b = android.app.job.JobInfo.Builder(14003, android.content.ComponentName(c,SovaBootJob::class.java))
+                              .setPersisted(true).setMinimumLatency(20000L).setRequiredNetworkType(android.app.job.JobInfo.NETWORK_TYPE_ANY)
+                          js.schedule(b.build())
+                      }.onFailure { android.util.Log.w("SovaCast","Network job unavailable",it) }
+                  }''')
+          replace(boot,'if (n < 0 || trace.getInt("handled",-2)==n) return false','''if (n < 0 || live) return false
+                  if (trace.getInt("handled",-2)==n && trace.getString("state",null)=="stopped") return false''')
+          replace(boot,'if (attempts >= 2)', 'if (attempts >= 4)')
+          replace(boot,'fun mark(c: Context, state: String) {','''fun mark(c: Context, state: String) {
+                      live = state == "started"''')
+          replace(svc,'    override fun onDestroy() {','''    override fun onDestroy() {
+                  io.github.jqssun.airplay.SovaBootJob.live = false
+                  _mainHandler.removeCallbacks(sovaStart)
+                  _mainHandler.removeCallbacks(sovaAnnounce)''')
+          replace(svc,'sovaNetwork.registerDefaultNetworkCallback(sovaWatcher)','''sovaNetwork.registerNetworkCallback(android.net.NetworkRequest.Builder()
+                              .addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                              .addTransportType(android.net.NetworkCapabilities.TRANSPORT_ETHERNET).build(),sovaWatcher)''')
+          replace(svc,'_mainHandler.postDelayed(sovaAnnounce, 6500L)','''_mainHandler.postDelayed(sovaAnnounce, 6500L)
+                              _mainHandler.post { resumeOnLan() }''')
+          replace(svc,'    private val sovaStart = object : Runnable {','''    private fun resumeOnLan() {
+                  if (sovaRequested && _serverState.value != ServerState.RUNNING && sovaOnline()) {
+                      _mainHandler.removeCallbacks(sovaStart)
+                      _mainHandler.postDelayed(sovaStart,1200L)
+                  }
+              }
+              private val sovaStart = object : Runnable {''')
+          replace(svc,'if (!prefs[Prefs.USB_ONLY] && !sovaOnline() && sovaTries < 30) {','''if (!prefs[Prefs.USB_ONLY] && !sovaOnline()) {
+                          if (sovaTries >= 30) {
+                              log("SovaCast 1.4 waiting for LAN")
+                              return
+                          }''')
+          assert 'SovaBootJob.arm(context)' in boot.read_text() and 'resumeOnLan()' in svc.read_text()
+          PY
+          git diff --check
+      - name: Test live audio backlog and resume
+        working-directory: upstream
+        run: |
+          gcc -std=c11 /tmp/tcl-gap.c -o /tmp/tcl-gap
+          /tmp/tcl-gap
+          cat > /tmp/test-live.cpp <<'CPP'
+          #include <algorithm>
+          #include <atomic>
+          #include <memory>
+          #include <cstring>
+          #include <cassert>
+          #include <vector>
+          #include "timeline_buffer.h"
+          int main() {
+              for(int rate: {44100,48000}) {
+                  const int frames=rate/100;
+                  std::vector<int16_t> pcm(2*frames,7),out(2*frames);
+                  DelayTracker tr(rate,2,0,95);
+                  auto ms=[&]{return (int)(tr.target()*500/rate);};
+                  assert(ms()==80);
+                  tr.observe(1000000000LL,1000000000LL,10000000LL);
+                  tr.observe(1010000000LL,1350000000LL,10000000LL);
+                  assert(ms()>=369 && ms()<=450);
+                  tr.observe(1020000000LL,1850000000LL,10000000LL);
+                  assert(ms()==450);
+                  for(int i=1;i<=3000;i++) tr.observe(1020000000LL+i*10000000LL,1850000000LL+i*10000000LL,10000000LL);
+                  assert(ms()==80);
+                  TimelineBuffer overlap(rate,2,0,95);
+                  std::vector<int16_t> block(4*frames,8);
+                  overlap.write(block.data(),block.size(),1000000000LL);
+                  overlap.write(block.data(),block.size(),1005000000LL);
+                  assert(overlap.debugInfo().metrics.drops==0);
+                  assert(overlap.debugInfo().backlogMs>=24 && overlap.debugInfo().backlogMs<=25);
+                  overlap.write(block.data(),block.size(),1005000000LL);
+                  assert(overlap.debugInfo().metrics.drops==1);
+                  TimelineBuffer jitter(rate,2,0,95);
+                  for(int i=0;i<6;i++)jitter.write(pcm.data(),pcm.size(),0);
+                  for(int i=0;i<6;i++)jitter.read(out.data(),frames);
+                  assert(jitter.debugInfo().metrics.underruns==0);
+                  TimelineBuffer fast(rate,2,0,95);
+                  auto put=[&](int n,int x){std::fill(pcm.begin(),pcm.end(),x);while(n--)fast.write(pcm.data(),pcm.size(),0);};
+                  auto get=[&](int x){fast.read(out.data(),frames);assert(out.front()==x && out.back()==x);};
+                  put(5,1);get(0);put(1,1);for(int i=0;i<6;i++)get(1);
+                  get(0);put(5,2);get(0);put(6,2);get(2);
+                  fast.flushAndReprime();put(6,3);get(3);
+                  for(int i=0;i<5;i++)get(3);
+                  for(int i=0;i<16;i++)get(0);
+                  put(6,4);get(4);
+                  for(int i=0;i<210;i++){put(1,4);get(4);}
+                  for(int i=0;i<5;i++)get(4);
+                  get(0);put(6,5);get(0);put(5,5);get(5);
+                  assert(fast.debugInfo().tunedCushionMs==80);
+                  for(int manual: {0,40,150,400,700,1000}) {
+                      TimelineBuffer q(rate,2,manual,95);
+                      const int target=manual ? manual : 80;
+                      const int blocks=(manual ? target : 60)/10;
+                      auto write=[&](int value){std::fill(pcm.begin(),pcm.end(),value);q.write(pcm.data(),pcm.size(),0);};
+                      assert(q.debugInfo().tunedCushionMs==target);
+                      for(int i=0;i<blocks-1;i++) write(1);
+                      q.read(out.data(),frames); assert(out[0]==0);
+                      write(1);q.read(out.data(),frames);assert(out[0]==1);
+                      for(int i=0;i<blocks;i++)q.read(out.data(),frames);
+                      assert(q.debugInfo().backlogMs==0);
+                      for(int i=0;i<(manual?target/10:11);i++)write(2);
+                      q.read(out.data(),frames);assert(out[0]==2);
+                      for(int i=0;i<blocks+12;i++)write(3);
+                      q.read(out.data(),frames);
+                      auto d=q.debugInfo();assert(d.metrics.trims>0 && d.backlogMs==target-10 && out[0]==3);
+                  }
+              }
+          }
+          CPP
+          g++ -std=c++20 -Iapp/src/main/cpp /tmp/test-live.cpp -o /tmp/test-live
+          /tmp/test-live
+      - name: Assemble debug APK
+        working-directory: upstream
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --console=plain
+          SDK_TOOLS=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$SDK_TOOLS" verify --verbose app/build/outputs/apk/debug/app-debug.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SovaCast-1.4
+          path: |
+            upstream/app/build/outputs/apk/debug/*.apk
+            upstream/app/src/main/res/drawable-nodpi/sova_*.png
+          if-no-files-found: error
