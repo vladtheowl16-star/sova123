@@ -72,6 +72,8 @@ jobs:
                   mDiagLastPtsNs = ptsNs;
                   const int ci = ctIndex(ct);''')
           timeline = 'app/src/main/cpp/timeline_buffer.h'
+          replace(timeline,'BASE_CREEP_SHIFT = 10;', 'BASE_CREEP_SHIFT = 8;')
+          replace(timeline,'FORGET_SHIFT = 8;', 'FORGET_SHIFT = 7;')
           replace(timeline,'MIN_CUSHION_MS = 0;', 'MIN_CUSHION_MS = 80;')
           replace(timeline,'MAX_CUSHION_MS = 1000;', 'MAX_CUSHION_MS = 450;')
           replace(timeline,'bool mHaveBase = false;', '''bool mHaveBase = false;
